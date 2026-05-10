@@ -1,0 +1,105 @@
+# =============================================================================
+#  ESPHome konfigurace – MeteoStanice32
+#
+#  Soubor definuje firmware ESPHome uzlu, který přijímá meteorologická data
+#  z přijímacího uzlu (prijmac) přes sériovou linku UART, parsuje JSON zprávy
+#  a publikuje naměřené hodnoty do systému Home Assistant prostřednictvím
+#  nativního ESPHome API.
+#
+#  Zpracování UART je implementováno v souboru meteo_uart.h a voláno
+#  v každém průchodu hlavní smyčky (on_loop).
+# =============================================================================
+
+esphome:
+  name: esphome-web-2fb8d0
+  friendly_name: MeteoStanice32
+  includes:
+    - meteo_uart.h
+  libraries:
+    - "bblanchon/ArduinoJson@6.21.3"
+  on_loop:
+    - lambda: |-
+        process_meteo_uart(
+          id(uart_bus),
+          id(meteo_teplota),
+          id(meteo_vitr),
+          id(meteo_srazky),
+          id(meteo_smer_raw),
+          id(meteo_smer_text),
+          id(meteo_json)
+        );
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+wifi:
+  ssid: "Internet_Fial"
+  password: "fuzzybreeze944"
+
+logger:
+  level: DEBUG
+
+api:
+
+ota:
+  - platform: esphome
+
+# -----------------------------------------------------------------------------
+#  UART sběrnice
+#  RX = GPIO16 – příjem JSON dat z přijímacího uzlu (prijmac)
+# -----------------------------------------------------------------------------
+uart:
+  id: uart_bus
+  rx_pin: GPIO16
+  baud_rate: 9600
+
+# -----------------------------------------------------------------------------
+#  Numerické senzory
+# -----------------------------------------------------------------------------
+sensor:
+
+  - platform: template
+    name: "Teplota"
+    id: meteo_teplota
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: template
+    name: "Rychlost větru"
+    id: meteo_vitr
+    unit_of_measurement: "m/s"
+    device_class: wind_speed
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: template
+    name: "Srážky"
+    id: meteo_srazky
+    unit_of_measurement: "mm"
+    device_class: precipitation
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: template
+    name: "Směr větru RAW"
+    id: meteo_smer_raw
+    unit_of_measurement: "°"
+    accuracy_decimals: 0
+
+# -----------------------------------------------------------------------------
+#  Textové senzory
+# -----------------------------------------------------------------------------
+text_sensor:
+
+  - platform: template
+    name: "Meteo JSON RAW"
+    id: meteo_json
+
+  - platform: template
+    name: "Směr větru"
+    id: meteo_smer_text
+    icon: "mdi:compass"

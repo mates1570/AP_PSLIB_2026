@@ -1,0 +1,209 @@
+/**
+ * @file vysilac.ino
+ * @brief Firmware vysílacího uzlu meteostanice
+ *
+ * Tento modul zajišťuje sběr meteorologických dat ze senzorů
+ * a jejich bezdrátový přenos do přijímacího uzlu prostřednictvím
+ * protokolu ESP-NOW. Mezi jednotlivými odesíláními je Wi-Fi modul
+ * vypnut za účelem snížení spotřeby energie.
+ *
+ * Použité senzory:
+ *   - DS18B20          – teplota (OneWire sběrnice)
+ *   - Čidlo srážek     – počítání překlopení (přerušení na GPIO 18)
+ *   - Anemometr        – rychlost větru (přerušení na GPIO 35)
+ *   - Větrná korouhev  – směr větru (ADC na GPIO 34)
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// =============================================
+//  KONFIGURACE
+// =============================================
+
+/** MAC adresa AP rozhraní přijímacího uzlu */
+uint8_t broadcastAddress[] = {0xEC, 0xE3, 0x34, 0xB4, 0x9E, 0xE1};
+
+/** GPIO piny senzorů */
+const int RAIN_PIN      = 18;   ///< Čidlo srážek (reed kontakt)
+const int WIND_SPD_PIN  = 35;   ///< Anemometr (reed kontakt)
+const int WIND_DIR_PIN  = 34;   ///< Větrná korouhev (odporový dělič → ADC)
+const int DS18B20_PIN   = 19;   ///< Teplotní senzor DS18B20 (OneWire)
+
+/** Interval mezi odesíláním dat v milisekundách */
+const unsigned long SEND_INTERVAL_MS = 30000;
+
+// =============================================
+//  DATOVÁ STRUKTURA
+// =============================================
+
+/**
+ * @brief Struktura přenášených meteorologických dat.
+ *
+ * Musí být totožná se strukturou v přijímacím uzlu.
+ */
+typedef struct struct_message {
+    float teplota;          ///< Teplota vzduchu [°C]
+    float srazky;           ///< Celkové srážky od spuštění [mm]
+    float rychlost_vetru;   ///< Průměrná rychlost větru za měřící interval [m/s]
+    int   smer_vetru_raw;   ///< Surová hodnota ADC větrné korouhve
+} struct_message;
+
+struct_message myData;
+
+OneWire oneWire(DS18B20_PIN);
+DallasTemperature sensors(&oneWire);
+
+/** Čítače pulzů aktualizované v přerušeních */
+volatile unsigned long rain_pulses = 0;
+volatile unsigned long wind_pulses = 0;
+
+unsigned long last_send_time = 0;
+bool first_run = true;
+
+/** Příznaky výsledku asynchronního odeslání ESP-NOW */
+volatile bool tx_done = false;
+volatile esp_now_send_status_t tx_status;
+
+// =============================================
+//  OBSLUŽNÉ RUTINY PŘERUŠENÍ
+// =============================================
+
+/** Přerušení čidla srážek – každý pulz odpovídá 0,2794 mm srážek */
+void IRAM_ATTR countRain() { rain_pulses++; }
+
+/** Přerušení anemometru – každý pulz odpovídá jedné otáčce za interval */
+void IRAM_ATTR countWind() { wind_pulses++; }
+
+// =============================================
+//  ESP-NOW CALLBACK
+// =============================================
+
+/**
+ * @brief Callback volaný po dokončení odeslání ESP-NOW paketu.
+ * @param mac_addr  MAC adresa příjemce
+ * @param status    Výsledek odeslání
+ */
+void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+    tx_status = status;
+    tx_done   = true;
+}
+
+// =============================================
+//  SETUP
+// =============================================
+
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("\n=== START METEOSTANICE ===");
+
+    // Snížení frekvence CPU pro úsporu energie
+    setCpuFrequencyMhz(80);
+
+    pinMode(RAIN_PIN,     INPUT_PULLUP);
+    pinMode(WIND_SPD_PIN, INPUT_PULLUP);
+    pinMode(WIND_DIR_PIN, INPUT);
+
+    // Wi-Fi se zapíná pouze při odesílání; výchozí stav je vypnuto
+    WiFi.mode(WIFI_OFF);
+
+    // Inicializace teplotního senzoru DS18B20
+    Serial.println("Hledám DS18B20...");
+    sensors.begin();
+    sensors.setWaitForConversion(true);
+
+    int deviceCount = sensors.getDeviceCount();
+    if (deviceCount == 0) {
+        Serial.println("VAROVÁNÍ: DS18B20 nenalezen!");
+    } else {
+        Serial.printf("Nalezené teplotní senzory: %d\n", deviceCount);
+    }
+
+    // Registrace přerušení pro čidla
+    attachInterrupt(digitalPinToInterrupt(RAIN_PIN),     countRain, FALLING);
+    attachInterrupt(digitalPinToInterrupt(WIND_SPD_PIN), countWind, FALLING);
+
+    Serial.println("Setup dokončen.\n");
+}
+
+// =============================================
+//  LOOP
+// =============================================
+
+void loop() {
+    if (first_run || (millis() - last_send_time >= SEND_INTERVAL_MS)) {
+        first_run      = false;
+        last_send_time = millis();
+
+        Serial.println("--- Měřím ---");
+
+        // --- Teplota ---
+        sensors.requestTemperatures();
+        float teplota = sensors.getTempCByIndex(0);
+        if (teplota == DEVICE_DISCONNECTED_C) {
+            Serial.println("CHYBA: DS18B20 odpojen");
+            teplota = -127.0f;
+        }
+
+        // --- Atomické přečtení a reset čítačů ---
+        noInterrupts();
+        unsigned long snap_rain = rain_pulses;
+        unsigned long snap_wind = wind_pulses;
+        wind_pulses = 0;   // Čítač větru se resetuje po každém intervalu
+        interrupts();
+
+        // --- Naplnění odesílané struktury ---
+        myData.teplota        = teplota;
+        myData.srazky         = snap_rain * 0.2794f;
+        myData.rychlost_vetru = ((float)snap_wind / (SEND_INTERVAL_MS / 1000.0f)) * 2.4f;
+        myData.smer_vetru_raw = analogRead(WIND_DIR_PIN);
+
+        // --- Zapnutí Wi-Fi a odeslání dat přes ESP-NOW ---
+        WiFi.mode(WIFI_STA);
+        esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+
+        if (esp_now_init() == ESP_OK) {
+            esp_now_register_send_cb(OnDataSent);
+
+            // Registrace přijímacího uzlu jako ESP-NOW peer
+            esp_now_peer_info_t peerInfo = {};
+            memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+            peerInfo.channel = 1;
+            peerInfo.encrypt = false;
+            peerInfo.ifidx   = WIFI_IF_STA;
+            esp_now_add_peer(&peerInfo);
+
+            tx_done = false;
+            esp_err_t result = esp_now_send(broadcastAddress, (uint8_t *)&myData, sizeof(myData));
+
+            if (result == ESP_OK) {
+                // Čekání na potvrzovací callback (timeout 500 ms)
+                unsigned long wait_start = millis();
+                while (!tx_done && (millis() - wait_start < 500)) {
+                    delay(5);
+                }
+                Serial.print("Stav odeslání: ");
+                Serial.println(tx_status == ESP_NOW_SEND_SUCCESS ? "Úspěch" : "Chyba");
+            } else {
+                Serial.printf("ESP-NOW send selhal, kód chyby: %d\n", result);
+            }
+
+            esp_now_deinit();
+        }
+
+        // Vypnutí Wi-Fi pro úsporu energie do dalšího intervalu
+        WiFi.mode(WIFI_OFF);
+        // --------------------------------------------------
+
+        Serial.printf("Teplota:        %.2f °C\n",  myData.teplota);
+        Serial.printf("Srážky celkem:  %.2f mm\n",  myData.srazky);
+        Serial.printf("Rychlost větru: %.2f m/s\n", myData.rychlost_vetru);
+        Serial.printf("Směr větru ADC: %d\n\n",     myData.smer_vetru_raw);
+    }
+
+    delay(1000);
+}

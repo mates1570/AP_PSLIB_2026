@@ -1,0 +1,198 @@
+/**
+ * @file prijmac.ino
+ * @brief Firmware přijímacího uzlu meteostanice
+ *
+ * Tento modul přijímá meteorologická data od vysílacího uzlu
+ * prostřednictvím protokolu ESP-NOW a zajišťuje jejich další zpracování:
+ *   - Přeposlání do ESPHome uzlu přes sériovou linku UART (Serial2)
+ *   - Zobrazení aktuálních hodnot na interní webové stránce
+ *
+ * ESP32 běží v režimu Wi-Fi Access Point, na jehož kanálu naslouchá
+ * ESP-NOW zprávy. Přijatá data jsou serializována do formátu JSON
+ * a odesílána na pinu TX (GPIO 17) rychlostí 9600 Bd.
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include "ESPAsyncWebServer.h"
+#include <ArduinoJson.h>
+
+// =============================================
+//  KONFIGURACE
+// =============================================
+
+const char* ap_ssid     = "ESP_METEO";   ///< SSID vlastního Access Pointu
+const char* ap_password = "123456789";   ///< Heslo Access Pointu
+const int   wifi_channel = 1;            ///< Kanál Wi-Fi (musí souhlasit s vysílačem)
+
+// =============================================
+//  DATOVÁ STRUKTURA
+// =============================================
+
+/**
+ * @brief Struktura přijímaných meteorologických dat.
+ *
+ * Musí být totožná se strukturou ve vysílacím uzlu.
+ */
+typedef struct struct_message {
+    float teplota;          ///< Teplota vzduchu [°C]
+    float srazky;           ///< Celkové srážky od spuštění [mm]
+    float rychlost_vetru;   ///< Průměrná rychlost větru za měřící interval [m/s]
+    int   smer_vetru_raw;   ///< Surová hodnota ADC větrné korouhve
+} struct_message;
+
+struct_message incomingData;
+
+/** Příznak indikující, zda bylo přijato alespoň jedno platné měření */
+volatile bool dataReceived = false;
+
+AsyncWebServer server(80);
+
+// =============================================
+//  POMOCNÁ FUNKCE – SMĚR VĚTRU
+// =============================================
+
+/**
+ * @brief Převod surové hodnoty ADC na textové označení světové strany.
+ *
+ * Prahové hodnoty ADC odpovídají odporovému děliči větrné korouhve.
+ *
+ * @param raw  Surová hodnota ADC (0–4095)
+ * @return     Řetězec s označením směru (např. "SV", "JZ")
+ */
+String getWindDirection(int raw) {
+    if (raw < 150)  return "SSV";
+    if (raw < 300)  return "V";
+    if (raw < 500)  return "VJV";
+    if (raw < 800)  return "JV";
+    if (raw < 1200) return "JJV";
+    if (raw < 1600) return "J";
+    if (raw < 2200) return "SV";
+    if (raw < 2700) return "SSZ";
+    if (raw < 3100) return "JJZ";
+    if (raw < 3400) return "JZ";
+    if (raw < 3700) return "S";
+    if (raw < 3900) return "ZJZ";
+    if (raw < 4000) return "SZ";
+    return "Z";
+}
+
+// =============================================
+//  ESP-NOW CALLBACK
+// =============================================
+
+/**
+ * @brief Callback volaný při příjmu ESP-NOW paketu.
+ *
+ * Zkontroluje délku přijatých dat, zkopíruje je do globální struktury
+ * a odešle JSON zprávu do ESPHome uzlu přes Serial2.
+ *
+ * @param mac       MAC adresa odesílatele
+ * @param incoming  Ukazatel na přijatá data
+ * @param len       Délka přijatých dat v bajtech
+ */
+void OnDataRecv(const uint8_t *mac, const uint8_t *incoming, int len) {
+    if (len != sizeof(incomingData)) {
+        Serial.printf("Varování: přijatá délka %d != očekávaná %d\n", len, sizeof(incomingData));
+        return;
+    }
+    memcpy(&incomingData, incoming, sizeof(incomingData));
+    dataReceived = true;
+
+    Serial.printf("Přijato: T=%.1f W=%.1f R=%.1f D=%d\n",
+                  incomingData.teplota, incomingData.rychlost_vetru,
+                  incomingData.srazky, incomingData.smer_vetru_raw);
+
+    // Sestavení JSON zprávy a odeslání do ESPHome uzlu přes UART
+    JsonDocument doc;
+    doc["t"] = incomingData.teplota;
+    doc["w"] = incomingData.rychlost_vetru;
+    doc["r"] = incomingData.srazky;
+    doc["d"] = incomingData.smer_vetru_raw;
+    String out;
+    serializeJson(doc, out);
+    out += "\n";
+    Serial2.print(out);
+}
+
+// =============================================
+//  WEB SERVER
+// =============================================
+
+/**
+ * @brief Inicializace a registrace obslužných rutin webového serveru.
+ *
+ * Stránka se obnovuje automaticky každých 5 sekund.
+ */
+void setupWebServer() {
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+        String html = "<!DOCTYPE html><html><head>"
+                      "<meta charset='UTF-8'>"
+                      "<meta http-equiv='refresh' content='5'>"
+                      "<title>Meteostanice</title>"
+                      "</head><body>";
+        html += "<h1>Meteostanice – Aktuální data</h1>";
+
+        if (dataReceived) {
+            html += "<p><b>Teplota:</b> "         + String(incomingData.teplota, 1)        + " °C</p>";
+            html += "<p><b>Rychlost větru:</b> "  + String(incomingData.rychlost_vetru, 1) + " m/s</p>";
+            html += "<p><b>Srážky:</b> "          + String(incomingData.srazky, 1)         + " mm</p>";
+            html += "<p><b>Směr větru:</b> "      + getWindDirection(incomingData.smer_vetru_raw)
+                    + " (" + String(incomingData.smer_vetru_raw) + ")</p>";
+        } else {
+            html += "<p>Zatím nebyla přijata žádná data.</p>";
+        }
+
+        html += "</body></html>";
+        request->send(200, "text/html; charset=utf-8", html);
+    });
+
+    server.begin();
+}
+
+// =============================================
+//  SETUP
+// =============================================
+
+void setup() {
+    Serial.begin(115200);
+
+    // UART komunikace s ESPHome uzlem (RX = GPIO 16, TX = GPIO 17)
+    Serial2.begin(9600, SERIAL_8N1, 16, 17);
+
+    // Spuštění Wi-Fi v režimu Access Point
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(ap_ssid, ap_password, wifi_channel);
+
+    Serial.print("AP IP adresa: ");
+    Serial.println(WiFi.softAPIP());
+
+    // Spuštění mDNS – stanice je dostupná na http://meteo.local
+    if (!MDNS.begin("meteo")) {
+        Serial.println("Chyba inicializace mDNS");
+    } else {
+        Serial.println("mDNS spuštěn – http://meteo.local");
+    }
+
+    // Inicializace ESP-NOW a registrace příjmového callbacku
+    if (esp_now_init() == ESP_OK) {
+        esp_now_register_recv_cb(OnDataRecv);
+        Serial.println("ESP-NOW připraven");
+    } else {
+        Serial.println("Chyba inicializace ESP-NOW!");
+    }
+
+    setupWebServer();
+    Serial.println("Webový server spuštěn");
+}
+
+// =============================================
+//  LOOP
+// =============================================
+
+void loop() {
+    // Veškerá logika je řízena přerušeními a callbacky;
+    // hlavní smyčka pouze udržuje chod systému.
+    delay(100);
+}

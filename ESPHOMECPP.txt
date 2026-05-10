@@ -1,0 +1,123 @@
+/**
+ * @file meteo_uart.h
+ * @brief Zpracování UART dat z přijímacího uzlu v prostředí ESPHome
+ *
+ * Soubor definuje pomocnou funkci process_meteo_uart(), která je volána
+ * v každém průchodu hlavní smyčky ESPHome (on_loop). Funkce čte bajty
+ * ze sériové linky, sestavuje z nich JSON zprávu a po úspěšném parsování
+ * publikuje jednotlivé hodnoty do příslušných ESPHome senzorů.
+ *
+ * Očekávaný formát příchozí JSON zprávy (ukončené znakem '\n'):
+ *   {"t":<teplota>,"w":<rychlost_vetru>,"r":<srazky>,"d":<smer_raw>}
+ */
+
+#pragma once
+#include "esphome.h"
+#include <ArduinoJson.h>
+
+// =============================================
+//  POMOCNÁ FUNKCE – SMĚR VĚTRU
+// =============================================
+
+/**
+ * @brief Převod surové hodnoty ADC větrné korouhve na textové označení.
+ *
+ * @param raw  Surová hodnota ADC (0–4095)
+ * @return     Řetězec s označením světové strany (např. "SV", "JZ")
+ */
+String get_wind_direction(int raw) {
+    if (raw < 150)  return "SSV";
+    if (raw < 300)  return "V";
+    if (raw < 500)  return "VJV";
+    if (raw < 800)  return "JV";
+    if (raw < 1200) return "JJV";
+    if (raw < 1600) return "J";
+    if (raw < 2200) return "SV";
+    if (raw < 2700) return "SSZ";
+    if (raw < 3100) return "JJZ";
+    if (raw < 3400) return "JZ";
+    if (raw < 3700) return "S";
+    if (raw < 3900) return "ZJZ";
+    if (raw < 4000) return "SZ";
+    return "Z";
+}
+
+// =============================================
+//  HLAVNÍ FUNKCE ZPRACOVÁNÍ UART
+// =============================================
+
+/**
+ * @brief Čtení a zpracování JSON dat příchozích přes UART.
+ *
+ * Funkce je určena pro volání z bloku on_loop v konfiguraci ESPHome.
+ * Interně udržuje statický řádkový buffer; data jsou zpracována vždy
+ * po příjmu ukončovacího znaku '\n'. Po úspěšném parsování jsou hodnoty
+ * publikovány do odpovídajících senzorů.
+ *
+ * @param uart            Ukazatel na instanci UART sběrnice
+ * @param t_sensor        Senzor teploty [°C]
+ * @param w_sensor        Senzor rychlosti větru [m/s]
+ * @param r_sensor        Senzor srážek [mm]
+ * @param d_raw_sensor    Senzor surové hodnoty ADC směru větru
+ * @param d_text_sensor   Textový senzor s označením světové strany
+ * @param json_raw_sensor Textový senzor pro ladění – přijatý JSON řetězec
+ */
+void process_meteo_uart(esphome::uart::UARTComponent *uart,
+                        esphome::sensor::Sensor *t_sensor,
+                        esphome::sensor::Sensor *w_sensor,
+                        esphome::sensor::Sensor *r_sensor,
+                        esphome::sensor::Sensor *d_raw_sensor,
+                        esphome::text_sensor::TextSensor *d_text_sensor,
+                        esphome::text_sensor::TextSensor *json_raw_sensor) {
+
+    const int max_line_length = 200;
+    static char buffer[max_line_length];
+    static int pos = 0;
+    uint8_t byte;
+
+    // Zpracování všech dostupných bajtů na sériové lince
+    while (uart->available()) {
+        uart->read_byte(&byte);
+        char readch = (char)byte;
+
+        // Znak návratu vozíku se ignoruje
+        if (readch == '\r') continue;
+
+        if (readch == '\n') {
+            // Konec řádku – zpracujeme obsah bufferu
+            if (pos > 0) {
+                buffer[pos] = '\0';
+                pos = 0;
+
+                // Publikování surového JSON řetězce pro účely ladění
+                json_raw_sensor->publish_state(buffer);
+                ESP_LOGD("meteo_uart", "UART prijato: %s", buffer);
+
+                // Parsování JSON a publikování jednotlivých hodnot
+                StaticJsonDocument<200> doc;
+                DeserializationError error = deserializeJson(doc, buffer);
+
+                if (!error) {
+                    if (doc.containsKey("t")) t_sensor->publish_state(doc["t"]);
+                    if (doc.containsKey("w")) w_sensor->publish_state(doc["w"]);
+                    if (doc.containsKey("r")) r_sensor->publish_state(doc["r"]);
+                    if (doc.containsKey("d")) {
+                        int raw = doc["d"];
+                        d_raw_sensor->publish_state(raw);
+                        d_text_sensor->publish_state(get_wind_direction(raw).c_str());
+                    }
+                } else {
+                    ESP_LOGW("meteo_uart", "Chyba parsovani JSON: %s", error.c_str());
+                }
+            }
+        } else {
+            // Ukládání bajtu do bufferu s ochranou proti přetečení
+            if (pos < max_line_length - 1) {
+                buffer[pos++] = readch;
+            } else {
+                ESP_LOGW("meteo_uart", "Buffer pretekl, obsah zahozen");
+                pos = 0;
+            }
+        }
+    }
+}
